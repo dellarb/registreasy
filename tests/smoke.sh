@@ -29,9 +29,12 @@ scratch_ip="10.$((RANDOM % 250)).$((RANDOM % 250)).$((RANDOM % 250))"
 # pass or fail; nothing here re-parses curl output.
 checks_pass=0
 checks_fail=0
+check_started="${EPOCHREALTIME/[.,]/}"
 record() {  # record PASS|FAIL <name> [file:line: detail]
     if [[ "$1" == PASS ]]; then checks_pass=$((checks_pass + 1)); else checks_fail=$((checks_fail + 1)); fi
-    echo "CHECK $2 $1${3:+ $3}"
+    local now="${EPOCHREALTIME/[.,]/}"
+    echo "CHECK $2 $1 $(( (now - check_started) / 1000 ))${3:+ $3}"
+    check_started="$now"
     if [[ "$1" == FAIL && -n "${3:-}" ]]; then
         echo "ASSERT $3"
     fi
@@ -185,9 +188,10 @@ expect 403 "$(request POST /api/delete -b "$push_cookie" -H 'X-Registreasy-Actio
 expect 400 "$(request POST /api/delete -b "$push_cookie" -H "Origin: $origin" -H 'X-Registreasy-Action: delete' \
     -H 'Content-Type: application/json' -d '{"repo":"smoke/does-not-exist","preview":true}')" "publisher session reaches the delete API"
 expect 403 "$(request DELETE /api/session -b "$push_cookie" -H "Origin: $origin")" "sign-out requires the action header"
-for c in "$pull_cookie" "$push_cookie"; do
-    expect 200 "$(request DELETE /api/session -b "$c" -H "Origin: $origin" -H 'X-Registreasy-Action: signout')" "sign out"
-    expect 401 "$(request GET /api/session -b "$c")" "signed-out cookie is rejected by the server"
+for session in reader publisher; do
+    if [[ "$session" == reader ]]; then c="$pull_cookie"; else c="$push_cookie"; fi
+    expect 200 "$(request DELETE /api/session -b "$c" -H "Origin: $origin" -H 'X-Registreasy-Action: signout')" "sign out ($session session)"
+    expect 401 "$(request GET /api/session -b "$c")" "signed-out cookie is rejected by the server ($session session)"
 done
 
 # --- Plain HTTP is LAN-only -----------------------------------------------------
@@ -223,6 +227,5 @@ if [[ -n "$location" ]]; then
         "${push[@]}" "$location")" "publisher can cancel the test upload"
 fi
 
-# The counts are informational: run-tests.sh only reads the line as "the run
-# finished", and a failing check exits through smoke_die before reaching it.
+# A failing check exits through smoke_die before reaching the summary.
 echo "SUMMARY $checks_pass $checks_fail 0"

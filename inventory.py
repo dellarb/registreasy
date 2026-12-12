@@ -561,36 +561,58 @@ def prune_index_children():
 
 
 def delete_images(body):
-    """Preview or delete tagged manifests in a single repository."""
+    """Preview or delete a subset of tagged manifests in a single repository.
+
+    The subset is the repository (no tag/tags), one tag, or an explicit list
+    of tags (bulk selection; each listed digest must be selected whole).
+    """
     repo = body.get("repo")
     tag = body.get("tag")
+    tags = body.get("tags")
     preview = body.get("preview") is True
     expected_plan = body.get("plan_id")
     if not preview and (not isinstance(expected_plan, str) or not PLAN_RE.fullmatch(expected_plan)):
         raise ValueError("confirmation requires a valid plan_id")
     if not valid_repo(repo):
         raise ValueError("invalid repository name")
+    if tag is not None and tags is not None:
+        raise ValueError("specify either tag or tags, not both")
     if tag is not None and (not isinstance(tag, str) or not TAG_RE.fullmatch(tag)):
         raise ValueError("invalid tag")
+    if tags is not None:
+        if (not isinstance(tags, list) or not tags or len(tags) > MAX_ITEMS
+                or any(not isinstance(t, str) or not TAG_RE.fullmatch(t) for t in tags)):
+            raise ValueError("invalid tags")
+        tags = sorted(set(tags))
 
     with maintenance.locked():
         if maintenance.active():
             raise maintenance.Busy("Garbage collection is in progress")
-        return delete_tagged_manifests(repo, tag, preview, expected_plan)
+        return delete_tagged_manifests(repo, tag, tags, preview, expected_plan)
 
 
-def delete_tagged_manifests(repo, tag, preview, expected_plan):
+def delete_tagged_manifests(repo, tag, tags, preview, expected_plan):
     encoded = urllib.parse.quote(repo, safe="/")
-    tags = repository_tags(encoded)
-    if not tags or (tag is not None and tag not in tags):
+    repo_tags = repository_tags(encoded)
+    requested = tags if tags is not None else ([tag] if tag is not None else None)
+    if not repo_tags or (requested is not None and any(t not in repo_tags for t in requested)):
         if not preview:
             raise Conflict("registry changed since the preview; review the new plan and try again")
-        raise ValueError("tag not found" if tag is not None else "repository not found or has no tags to delete")
-    digests = tag_digests(repo, tags)
-    plan_id = hashlib.sha256(json.dumps([repo, tag, digests], sort_keys=True).encode()).hexdigest()
+        raise ValueError("tag not found" if requested is not None else "repository not found or has no tags to delete")
+    digests = tag_digests(repo, repo_tags)
+    # Bind a subset plan to the exact selection; keep the existing hash inputs
+    # for the single-tag and whole-repository plans.
+    plan_scope = tags if tags is not None else tag
+    plan_id = hashlib.sha256(json.dumps([repo, plan_scope, digests], sort_keys=True).encode()).hexdigest()
     if not preview and expected_plan != plan_id:
         raise Conflict("registry changed since the preview; review the new plan and try again")
-    if tag is None:
+    if tags is not None:
+        removed_tags = list(tags)
+        selected_digests = {digests[t] for t in removed_tags}
+        aliases = sorted(t for t, digest in digests.items() if t not in removed_tags and digest in selected_digests)
+        if aliases:
+            raise ValueError("This manifest also has tags: " + ", ".join(aliases))
+    elif tag is None:
         removed_tags = sorted(digests)
     else:
         aliases = sorted(t for t, digest in digests.items() if t != tag and digest == digests[tag])
@@ -604,7 +626,7 @@ def delete_tagged_manifests(repo, tag, preview, expected_plan):
     remove_digests = delete_order(graph, selected)
     result = {
         "repository": repo,
-        "scope": "repository" if tag is None else "tag",
+        "scope": "selected" if tags is not None else ("repository" if tag is None else "tag"),
         "tag": tag,
         "tags": removed_tags,
         "digests": remove_digests,
@@ -965,7 +987,8 @@ class Handler(BaseHTTPRequestHandler):
             self.as_json(*error)
             return
         try:
-            body = self.read_json()
+            # A bulk selection can list up to MAX_ITEMS tags; other actions stay small.
+            body = self.read_json(512 * 1024 if action == "delete" else 4096)
         except ValueError as exc:
             self.as_json(400, {"error": "bad_request", "message": str(exc)[:150]})
             return

@@ -7,3 +7,6 @@ data
 tests
 README.md
 *.log
+docs
+**/__pycache__
+.impeccable

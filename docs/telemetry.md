@@ -101,7 +101,7 @@ work; its session identifier is shown as zeros.
 | Field | Meaning |
 | --- | --- |
 | `product` | `registreasy` |
-| `version` | The release version (e.g. `1.0.0`) for release images, otherwise the version label (`dev`), normalised |
+| `version` | The release version (e.g. `1.0.0`) for release images, taken from the release tag; `dev` for images built locally, normalised |
 | `public_key` | The **persistent pseudonymous installation identifier** (see below) |
 | `timestamp`, `submission_id` | Send time and a random per-submission identifier |
 | `proof` | Proof of work, used as an anti-abuse measure |
@@ -213,7 +213,7 @@ including backups and abuse-control records.
 | --- | --- | --- |
 | `DO_NOT_TRACK` | unset | `1` or `true` forces automatic reporting off and hides the banner |
 | `REGISTREASY_TELEMETRY_DEPLOYMENT` | `docker` | Optional deployment label (lowercase letters, digits, `-`, `_`; an invalid label is omitted) |
-| `REGISTREASY_VERSION` (build arg) | `dev` | Version reported to the collector |
+| `REGISTREASY_VERSION` (build arg) | `dev` | Version reported to the collector; release images set it from the release tag |
 
 The collector URL is fixed in the application. Telemetry and feedback are never on the request path: if
 the collector is unreachable or the client cannot start, the registry serves pulls and pushes, deletes,

@@ -113,3 +113,8 @@ Pull requests welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabil
 ## Acknowledgements
 
 Registreasy builds on [CNCF Distribution](https://github.com/distribution/distribution), [Nginx](https://nginx.org/), [Alpine Linux](https://alpinelinux.org/), Python and [QuollCall](https://github.com/dellarb/quollcall). Thanks to the maintainers and contributors who make these projects possible. See [third-party software and licences](THIRD_PARTY_NOTICES.md) for details.
+
+
+## Testing
+
+Run `bash tests/run-tests.sh` for unit tests. Start with `tests/.test-runs/latest/failures.txt` when a check fails and read its detail log for more context. See the [contributor test instructions](CONTRIBUTING.md#project-layout-and-tests) for HTTP smoke tests and runner options.

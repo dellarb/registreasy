@@ -187,6 +187,45 @@ class DeleteCollectionTest(unittest.TestCase):
         self.assertTrue(marker.exists())
         self.assertFalse(inventory.maintenance.active())
 
+    def test_selected_subset_preview_and_confirm(self):
+        self.tags.update(index=self.index, other=self.other)
+        self.revision(self.index)
+        self.revision(self.other)
+        self.references[self.index] = {self.child}
+        preview = inventory.delete_images({"repo": "team", "tags": ["latest", "index"], "preview": True})
+        self.assertEqual(preview["scope"], "selected")
+        self.assertEqual(preview["tags"], ["index", "latest"])
+        self.assertEqual(preview["digests"], [self.index, self.child])
+        with mock.patch.object(inventory, "remove_manifest", return_value="deleted") as deletion:
+            result = inventory.delete_images({"repo": "team", "tags": preview["tags"], "plan_id": preview["plan_id"]})
+        self.assertEqual(result["outcome"], "confirmed")
+        self.assertEqual([call.args[1] for call in deletion.call_args_list], [self.index, self.child])
+
+    def test_selected_subset_refusals(self):
+        self.tags.update(index=self.index, other=self.other, alias=self.child)
+        self.revision(self.index)
+        self.revision(self.other)
+        self.references[self.index] = {self.child}
+        with self.assertRaisesRegex(ValueError, "also has tags: alias"):
+            inventory.delete_images({"repo": "team", "tags": ["latest"], "preview": True})
+        del self.tags["alias"]
+        with self.assertRaisesRegex(ValueError, "referenced by retained manifest"):
+            inventory.delete_images({"repo": "team", "tags": ["latest"], "preview": True})
+        with self.assertRaisesRegex(ValueError, "tag not found"):
+            inventory.delete_images({"repo": "team", "tags": ["index", "nope"], "preview": True})
+        for body in ({"tags": []}, {"tags": ["bad tag"]}, {"tags": "latest"}):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "invalid tags"):
+                inventory.delete_images({"repo": "team", "preview": True, **body})
+        with self.assertRaisesRegex(ValueError, "either tag or tags"):
+            inventory.delete_images({"repo": "team", "tag": "latest", "tags": ["latest"], "preview": True})
+        preview = inventory.delete_images({"repo": "team", "tags": ["latest", "index", "latest"], "preview": True})
+        self.assertEqual(preview["tags"], ["index", "latest"])
+        with self.assertRaises(inventory.Conflict):
+            inventory.delete_images({"repo": "team", "tags": ["index", "latest", "other"], "plan_id": preview["plan_id"]})
+        del self.tags["latest"]
+        with self.assertRaises(inventory.Conflict):
+            inventory.delete_images({"repo": "team", "tags": preview["tags"], "plan_id": preview["plan_id"]})
+
     def test_index_cleanup_rechecks_tags_and_retained_references(self):
         nested, shared, retagged, retained, by_digest = ("sha256:" + c * 64 for c in "def01")
         self.tags = {"latest": self.index}

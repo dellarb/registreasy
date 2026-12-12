@@ -21,6 +21,7 @@ jobs:
     outputs:
       image: ${{ steps.meta.outputs.image }}
       digest: ${{ steps.build.outputs.digest }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,17 +35,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          # The version the image reports to QuollCall, without the tag's leading "v".
+          version="${TAG#v}"
+          [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            REGISTREASY_VERSION=${{ steps.meta.outputs.version }}
           tags: ${{ steps.meta.outputs.image }}:candidate-${{ github.run_id }}-${{ github.run_attempt }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.licenses=AGPL-3.0-only
 
   verify-candidate:
@@ -59,6 +71,7 @@ jobs:
       packages: read
     env:
       CANDIDATE: ${{ needs.build-candidate.outputs.image }}@${{ needs.build-candidate.outputs.digest }}
+      EXPECTED_VERSION: ${{ needs.build-candidate.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,6 +85,9 @@ jobs:
       - name: Verify the candidate by digest
         run: |
           docker pull "$CANDIDATE"
+          reported="$(docker run --rm --entrypoint sh "$CANDIDATE" -c 'printf %s "$REGISTREASY_VERSION"')"
+          echo "image reports version $reported"
+          [[ "$reported" == "$EXPECTED_VERSION" ]]
           bash tests/release-candidate.sh "$CANDIDATE"
 
   publish:

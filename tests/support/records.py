@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import time
+import traceback
 import unittest
 import uuid
 
@@ -49,7 +50,7 @@ def current_test():
 
 
 def _emit(line):
-    sys.stdout.write(line + "\n")
+    sys.stdout.write("\n" + line + "\n")
     sys.stdout.flush()
 
 
@@ -178,6 +179,8 @@ class Recorder:
     # The id used everywhere in the run folder: tests/test_auth.py::Class.test
     @staticmethod
     def id_for(test):
+        if isinstance(test, unittest.loader._FailedTest):
+            return "tests/" + test._testMethodName.replace(".", "/") + ".py"
         cls = type(test)
         module = getattr(sys.modules.get(cls.__module__), "__file__", None) or cls.__module__
         return f"{_relative(module)}::{cls.__name__}.{getattr(test, '_testMethodName', 'unknown')}"
@@ -211,11 +214,19 @@ class RecordingResult(unittest.TextTestResult):
         super().__init__(stream, descriptions, verbosity)
         self.recorder = recorder
         self._started = {}
+        self._failed_subtests = set()
 
     def startTest(self, test):
         self.recorder.begin(test)
         self._started[test] = time.monotonic()
         super().startTest(test)
+
+    def stopTest(self, test):
+        if test in self._failed_subtests and current_test() == self.recorder.id_for(test):
+            self.recorder.end(test, "FAIL", self._elapsed(test))
+        self._failed_subtests.discard(test)
+        self._started.pop(test, None)
+        super().stopTest(test)
 
     def _elapsed(self, test):
         return (time.monotonic() - self._started.get(test, time.monotonic())) * 1000
@@ -230,6 +241,18 @@ class RecordingResult(unittest.TextTestResult):
         self.recorder.end(test, "FAIL", self._elapsed(test))
 
     def addError(self, test, err):
+        if isinstance(test, unittest.loader._FailedTest):
+            # Discovery wraps the original traceback in an ImportError message.
+            value = err[1]
+            uid = self.recorder.id_for(test)
+            frames = re.findall(r'^\s*File "([^"]+)", line (\d+)', str(value), re.MULTILINE)
+            where = next((f"{uid}:{line}" for path, line in reversed(frames)
+                          if _relative(path) == uid), f"{uid}:0")
+            _record_assert(where, str(value).splitlines()[-1])
+            traceback.print_exception(*err, file=self.stream)
+            self.recorder.end(test, "CRASH", self._elapsed(test))
+            super().addError(test, err)
+            return
         # unittest calls this for exceptions that are not test failures too
         # (assertion helpers used outside a test, errors in setUp); they are
         # failures of this test either way.
@@ -278,6 +301,7 @@ class RecordingResult(unittest.TextTestResult):
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
         if err is not None:
+            self._failed_subtests.add(test)
             kind, value, tb = err
             params = subtest.params
             self._explain_exception(err)

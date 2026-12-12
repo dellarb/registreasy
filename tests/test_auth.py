@@ -200,12 +200,11 @@ class HandlerTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # One server and one event loop for the whole class. Starting and, above
-        # all, stopping a server costs ~0.5 s (serve_forever polls every 0.5 s),
-        # which used to dominate the suite. The server itself is stateless per
-        # request; everything a request reads is patched per test in setUp.
+        # Share the server within the class. shutdown() waits for serve_forever’s
+        # next poll, so use a short interval on this test-only server.
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), inventory.Handler)
-        cls.server_thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.server_thread = threading.Thread(target=cls.server.serve_forever,
+                                             kwargs={"poll_interval": 0.01}, daemon=True)
         cls.server_thread.start()
 
     @classmethod

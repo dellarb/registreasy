@@ -61,6 +61,19 @@ wait_healthy() {
     return 1
 }
 
+# A semver image tag (v1.2.3, 1.2.3-beta.1) must be the version the image was built with.
+version() {
+    local tag reported expected
+    tag="${1##*:}"
+    reported="$(docker run --rm --entrypoint sh "$1" -c 'printf %s "$REGISTREASY_VERSION"')"
+    if [[ "$1" == *@sha256:* ]]; then
+        [[ "$reported" != dev && -n "$reported" ]] || { echo "image reports version '$reported'" >&2; return 1; }
+        return
+    fi
+    expected="${tag#v}"
+    [[ "$reported" == "$expected" ]] || { echo "image reports version '$reported', expected '$expected'" >&2; return 1; }
+}
+
 maintenance() {
     curl --max-time 5 -fsS "${push[@]}" "$@" "$endpoint/api/maintenance"
 }
@@ -92,6 +105,8 @@ run_gc() {
 endpoint="http://$("${source_compose[@]}" port registreasy 5000)"
 registry="localhost:${endpoint##*:}"
 wait_healthy
+# The release image must report its own tag to the collector, not the "dev" build-arg default.
+version "$image"
 push=(-u "push:$PUSH_PASSWORD")
 pull=(-u "pull:$PULL_PASSWORD")
 check_web_signin

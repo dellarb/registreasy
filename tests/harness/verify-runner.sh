@@ -77,7 +77,7 @@ source = open(path).read()
 
 stub = (
     "test_execute_unit() {  # harness stub: the real execution step is replaced\n"
-    f"    cat {raw!r}\n"
+    f'    sed "s|/repo/|$PWD/|g" {raw!r}\n'
     "    return 0\n"
     "}\n"
     "test_execute_smoke() {\n"
@@ -136,7 +136,7 @@ latest() { echo "$CASE_DIR/tests/.test-runs/latest"; }
 assert_layout() {  # assert_layout <name>
     local name="$1" run file
     run="$(latest)"
-    for file in summary.txt failures.txt failures.tsv raw.txt records.txt meta.txt tests.txt history.tsv; do
+    for file in summary.txt failures.txt failures.tsv raw.txt raw.log records.txt meta.txt tests.txt history.tsv phases.tsv; do
         check "$name: $file written" test -f "$run/$file"
     done
     check "$name: one log per test in detail/" test -d "$run/detail"
@@ -234,6 +234,7 @@ grep_check "death: the open bracket is ERROR, never a pass" \
     '^ERROR tests/test_auth.py::SessionStoreTest.test_delete' "$run/failures.txt"
 grep_check "death: the engine's last frame gives the source line" \
     'tests/test_auth.py:41: runner died inside this test' "$run/failures.txt"
+absent_check "death: an unrelated engine frame is not attributed" 'tests/test_config\.py:97' "$run/failures.txt"
 absent_check "death: the dead test is not recorded as PASS" \
     '^PASS\ttests/test_auth.py::SessionStoreTest.test_delete$' "$run/tests.txt"
 grep_check "death: the test before it still passes" \
@@ -255,6 +256,7 @@ grep_check "load: the counts are marked unreliable" 'all counts unreliable' "$ru
 grep_check "load: the test that never reported is named" \
     'missing records: tests/test_inventory_metadata.py::ManifestMetadataTest.test_size_for_selected_platform' \
     "$run/summary.txt"
+grep_check "load: protocol summary drift is independently reported" 'COUNT MISMATCH .*SUMMARY' "$run/summary.txt"
 grep_check "load: meta records the mismatch" '^count_mismatch: yes$' "$run/meta.txt"
 
 # ------------------------------------------------------------ 5. clean run

@@ -89,6 +89,13 @@ class TelemetryTest(unittest.TestCase):
         self.assertNotIn("repo", str(data).lower().replace("repositories_total", ""))
         self.assertFalse(list(self.data.iterdir()))  # preview creates no identity
 
+    def test_reported_version_comes_from_the_build_arg_and_is_safe(self):
+        for value, expected in (("1.2.3", "1.2.3"), ("0.1.0-beta.3", "0.1.0-beta.3"), ("", "dev"),
+                                ("1.2.3 bad", "dev"), ("x" * 65, "dev")):
+            with self.subTest(value=value):
+                with mock.patch.dict(telemetry.os.environ, {"REGISTREASY_VERSION": value}):
+                    self.assertEqual(telemetry.version(), expected)
+
     def test_feedback_validation_errors_and_rate_limit(self):
         for body in ({"message": ""}, {"message": "x" * 5001}, {"message": "hi", "type": "nope"}, {"message": "hi", "reply_email": "bad"}):
             with self.assertRaises(ValueError):
@@ -189,8 +196,9 @@ class VendoredSdkTest(unittest.TestCase):
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
+        listener.settimeout(10)
         self.addCleanup(listener.close)
-        received = threading.Event()
+        received, release = threading.Event(), threading.Event()
 
         def serve():
             try:
@@ -217,9 +225,16 @@ class VendoredSdkTest(unittest.TestCase):
                         return
                     body += data
                 received.set()
-                time.sleep(2)  # hold the response back, then hang up
+                release.wait(10)  # withhold headers until the client deadline is checked
 
-        threading.Thread(target=serve, daemon=True).start()
+        collector = threading.Thread(target=serve, daemon=True)
+        collector.start()
+        def stop_collector():
+            release.set()
+            collector.join(10)
+            self.assertFalse(collector.is_alive(), "the collector did not stop")
+
+        self.addCleanup(stop_collector)
         client = self.client(origin="http://127.0.0.1:%d" % listener.getsockname()[1])
         began = time.monotonic()
         with self.assertRaises(quollcall.DeliveryUncertainError):

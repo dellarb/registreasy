@@ -13,17 +13,17 @@
 <script defer src="/inventory.js"></script>
 </head>
 <body>
-<main class="shell">
-<header class="header">
-  <div class="brand"><picture class="mark" aria-hidden="true"><source srcset="/reggie-dark.svg" media="(prefers-color-scheme: dark)"><img src="/reggie-light.svg" alt=""></picture><div><strong>Registreasy</strong><small>Container image registry</small></div></div>
+<header><div class="shell header">
+  <div class="brand"><picture class="mark" aria-hidden="true"><source srcset="/reggie-dark.svg" media="(prefers-color-scheme: dark)"><img src="/reggie-light.svg" alt=""></picture><div><strong>Registreasy</strong></div></div>
   <div class="header-right">
+    <span id="access"></span>
     <div class="status"><span id="status-dot" class="dot loading"></span><span id="status-text">Checking health…</span></div>
-    <button id="refresh" type="button" class="hidden">↻ Refresh</button>
-    <button id="feedback-open" type="button" class="ghost hidden" aria-haspopup="dialog">Feedback</button>
-    <button id="settings" type="button" class="ghost hidden">Settings</button>
-    <button id="signout" type="button" class="ghost hidden">Sign out</button>
+    <button id="feedback-open" type="button" class="ghost hidden" aria-haspopup="dialog" title="Feedback" aria-label="Feedback"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v13H9l-5 4z M8 9h8 M8 12h5"/></svg><span>Feedback</span></button>
+    <button id="settings" type="button" class="ghost hidden" title="Settings" aria-label="Settings"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4 M7 7a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M13 17a2 2 0 1 0 4 0a2 2 0 1 0-4 0"/></svg><span>Settings</span></button>
+    <button id="signout" type="button" class="ghost hidden" title="Sign out" aria-label="Sign out"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H4v16h6 M9 12h12m-5-5 5 5-5 5"/></svg><span>Sign out</span></button>
   </div>
-</header>
+</div></header>
+<main class="shell">
 
 <section id="signin" class="signin" aria-labelledby="signin-title">
   <div class="signin-card">
@@ -42,12 +42,20 @@
 </section>
 
 <section id="app" class="hidden">
-<section class="stats" aria-label="Registry statistics">
-  <div class="stat"><small>Repositories</small><strong id="repo-count">—</strong></div>
-  <div class="stat"><small>Tags</small><strong id="tag-count">—</strong></div>
-  <div class="stat"><small>Registry size</small><strong id="registry-size" aria-live="polite">—</strong></div>
-  <div class="stat"><small>Last checked</small><strong id="last-checked" class="time">—</strong></div>
-</section>
+<div class="overview">
+  <div>
+    <h1>Image inventory</h1>
+    <div class="stats" aria-label="Registry statistics">
+      <span><strong id="repo-count">—</strong> <span id="repo-label">repositories</span></span>
+      <span><strong id="tag-count">—</strong> <span id="tag-label">tags</span></span>
+      <span>Registry size <strong id="registry-size" aria-live="polite">—</strong></span>
+    </div>
+  </div>
+  <div class="sync">
+    <span>Last checked <time id="last-checked">—</time></span>
+    <button id="refresh" type="button" class="hidden"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6 M20 4v6h-6"/></svg>Refresh</button>
+  </div>
+</div>
 <section id="telemetry-banner" class="telemetry-banner hidden" aria-labelledby="telemetry-banner-title">
   <h2 id="telemetry-banner-title">Help improve Registreasy</h2>
   <ul class="telemetry-choices">
@@ -134,8 +142,14 @@
   <div class="toast-body"></div>
   <button id="delete-result-close" type="button" class="toast-close" aria-label="Dismiss">&times;</button>
 </div>
-<label for="filter" class="filter-label">Filter repositories or tags</label>
-<input id="filter" type="search" placeholder="Search images or versions…" autocomplete="off">
+<div class="toolbar">
+  <label class="search">
+    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg>
+    <input id="filter" type="search" aria-label="Filter repositories or tags" aria-keyshortcuts="/" placeholder="Search repos or tags" autocomplete="off">
+    <kbd>/</kbd>
+  </label>
+  <button type="button" id="fold" class="ghost" disabled>Collapse all</button>
+</div>
 <div id="notice" class="notice" role="status">Loading inventory…</div>
 <section id="repositories" aria-label="Repositories" class="repositories"></section>
 <footer>
