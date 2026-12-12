@@ -140,6 +140,64 @@ jobs:
           repo=test/ci__app--image
           target="\"repo\":\"$repo\",\"tag\":\"ci\""
           publisher=(-u push:test-push-password)
+          # Store a byte-distinct copy of the image manifest under long aliases.
+          # The original ci tag must survive the bulk delete for the single-tag checks below.
+          manifests="http://127.0.0.1:15000/v2/$repo/manifests"
+          accept='Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+          manifest="$(curl -fsS "${publisher[@]}" -H "$accept" "$manifests/ci" |
+            python3 -m json.tool)"
+          media_type="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["mediaType"])' <<< "$manifest")"
+          mapfile -t tags < <(printf 'bulk-%0115d\n' {1..36})
+          for tag in "${tags[@]}"; do
+            curl -fsS "${publisher[@]}" -X PUT -H "Content-Type: $media_type" \
+              --data-binary "$manifest" "$manifests/$tag" >/dev/null
+          done
+          bulk_selection() {
+            python3 -c 'import json,sys; print(json.dumps({"repo":sys.argv[1], "tags":sys.argv[2:]}))' "$repo" "$@"
+          }
+          bulk_target="$(bulk_selection "${tags[@]}")"
+          bulk_preview="${bulk_target%\}},\"preview\":true}"
+          test "${#bulk_preview}" -gt 4096
+          test "$(api "$bulk_preview" | tail -1)" = 401
+          test "$(api "$bulk_preview" -u pull:test-pull-password | tail -1)" = 403
+          partial_target="$(bulk_selection "${tags[@]:1}")"
+          refused="$(api "${partial_target%\}},\"preview\":true}" "${publisher[@]}")"
+          test "$(tail -1 <<< "$refused")" = 400
+          head -n -1 <<< "$refused" | python3 -c '
+          import json, sys
+          x = json.load(sys.stdin)
+          assert x["error"] == "delete_refused" and "also has tags: " + sys.argv[1] in x["message"], x
+          ' "${tags[0]}"
+          preview="$(api "$bulk_preview" "${publisher[@]}")"
+          test "$(tail -1 <<< "$preview")" = 200
+          plan_id="$(head -n -1 <<< "$preview" | python3 -c '
+          import json, sys
+          x = json.load(sys.stdin)
+          assert x["preview"] and not x["deleted"] and x["scope"] == "selected", x
+          assert x["tags"] == sys.argv[1:] and len(x["digests"]) == 1, x
+          print(x["plan_id"])
+          ' "${tags[@]}")"
+          confirmation="${bulk_target%\}},\"plan_id\":\"$plan_id\"}"
+          test "$(api "$confirmation" -u pull:test-pull-password | tail -1)" = 403
+          tag_list() {
+            curl -fsS "${publisher[@]}" "http://127.0.0.1:15000/v2/$repo/tags/list" | python3 -c '
+          import json, sys
+          actual = sorted(json.load(sys.stdin)["tags"])
+          assert actual == sorted(sys.argv[1:]), actual
+          ' "$@"
+          }
+          tag_list ci "${tags[@]}"
+          confirmed="$(api "$confirmation" "${publisher[@]}")"
+          test "$(tail -1 <<< "$confirmed")" = 200
+          head -n -1 <<< "$confirmed" | python3 -c '
+          import json, sys
+          x = json.load(sys.stdin)
+          assert not x["preview"] and x["deleted"] and x["outcome"] == "confirmed", x
+          assert x["tags"] == sys.argv[1:], x
+          ' "${tags[@]}"
+          tag_list ci
+          curl -fsS "${publisher[@]}" -H "$accept" "$manifests/ci" >/dev/null
+
           # Only the publisher may delete, and only with the action header.
           test "$(api "{$target}" | tail -1)" = 401
           test "$(api "{$target}" -u pull:test-pull-password | tail -1)" = 403
