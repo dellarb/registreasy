@@ -43,6 +43,12 @@ Replace each example password with a different random secret.
 docker compose up -d
 ```
 
+### One-click deploy on Railway
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/registreasy)
+
+The [Railway template](https://railway.com/deploy/registreasy) runs `ghcr.io/dellarb/registreasy:latest` with a volume on `/data` behind Railway's HTTPS domain. `PUSH_PASSWORD` and `PULL_PASSWORD` are generated per deployment; find them in the service's variables and use the Railway domain as the registry host, with no `insecure-registries` setting.
+
 ## Push and pull
 
 The quick start publishes port `5000` on every IPv4 interface, so other machines on a trusted LAN or VPN can reach `localhost:5000` from the machine itself, or the same port on the registry host from elsewhere. Keep the `0.0.0.0` prefix: a bare `5000:5000` also listens on IPv6, where Docker's proxy hides the client address and internet clients would pass the private-address check. To keep the registry on the host only, use `127.0.0.1:5000:5000`. To use a different host port, publish it as `0.0.0.0:<port>:5000`. With plain HTTP, add the endpoint to the client's Docker `insecure-registries` setting and restart Docker. Only the push account can publish.
