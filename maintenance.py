@@ -124,8 +124,12 @@ def change(action, body):
         return view(state, now)
 
 
-def queue(trigger, now):
-    save(JOB, {"trigger": trigger, "started_at": now.isoformat()})
+def queue(trigger, now, delete=None):
+    job = {"trigger": trigger, "started_at": now.isoformat()}
+    if delete:
+        job["delete"] = delete
+    save(JOB, job)
+    return job
 
 
 def eligible(state, local):

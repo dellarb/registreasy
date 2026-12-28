@@ -99,8 +99,8 @@ Telemetry is optional and off until a **push-account** user opts in (banner or *
 | `TZ` | `UTC` | Default IANA timezone for scheduled garbage collection; a timezone saved in Settings takes precedence |
 | `GC_DRAIN_SECONDS` | `30` | Seconds allowed for each drain wait before garbage collection |
 | `GC_TIMEOUT_SECONDS` | `900` | Seconds allowed for a garbage collection run |
-| `SESSION_IDLE_SECONDS` | `1800` | Web session idle timeout |
-| `SESSION_MAX_SECONDS` | `43200` | Maximum web session lifetime |
+| `SESSION_IDLE_SECONDS` | `604800` (7 days) | Web session idle timeout |
+| `SESSION_MAX_SECONDS` | `2592000` (30 days) | Maximum web session lifetime; the sign-in cookie expires with it |
 | `SESSION_LIMIT` | `1000` | Maximum signed-in sessions kept; the least recently used is dropped first |
 
 **Build from source.** `git clone https://github.com/dellarb/registreasy.git`, set `PUSH_PASSWORD` in `.env` and optionally `PULL_PASSWORD` to require authenticated pulls, then `docker compose up -d --build`.

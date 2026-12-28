@@ -126,9 +126,9 @@
   <h2 id="delete-title">Delete:</h2>
   <div id="delete-meta" class="delete-meta"></div>
   <div id="delete-body" hidden>
-    <p class="tel-note"><strong>Before you delete:</strong> Make sure nothing is being pushed to this repository. A push that arrives while the delete runs stops it with a 'registry changed' error, and nothing is removed.</p>
+    <p class="tel-note"><strong>Before you delete:</strong> Make sure nothing is being pushed to this repository. Pushes are not held during <strong>Delete</strong>, so a tag pushed or moved onto an image while it is being removed can be lost.</p>
     <p class="tel-note"><strong>Delete:</strong> Removes the image from the registry. Disk space is reclaimed the next time garbage collection runs.</p>
-    <p class="tel-note"><strong>Delete and collect now:</strong> Removes the image from the registry and runs garbage collection straight away. The registry will be briefly offline: pushes and pulls fail until it finishes.</p>
+    <p class="tel-note"><strong>Delete and collect now:</strong> Takes the registry briefly offline, lets transfers in progress finish, then deletes and runs garbage collection. New pushes and pulls fail until it finishes. If transfers do not finish in time, or the repository has changed, nothing is deleted.</p>
   </div>
   <p class="delete-busy hidden" id="delete-busy" role="status"><i class="spinner" aria-hidden="true"></i><span></span></p>
   <p class="form-error hidden" id="delete-error" role="alert"></p>

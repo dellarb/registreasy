@@ -193,8 +193,16 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Check each process separately: kill with several PIDs succeeds if any is alive.
+services_running() {
+    local pid
+    for pid in "$registry_pid" "$nginx_pid" "$inventory_pid"; do
+        kill -0 "$pid" 2>/dev/null || return 1
+    done
+}
+
 # Nginx owns the only public listener. Quit stops admission while requests drain.
-while kill -0 "$registry_pid" "$nginx_pid" "$inventory_pid" 2>/dev/null; do
+while services_running; do
     if [[ -f /data/.registreasy-gc-job.json ]]; then
         gc_log 'maintenance requested; closing listener and draining requests'
         kill -QUIT "$nginx_pid" 2>/dev/null || true
@@ -214,8 +222,9 @@ while kill -0 "$registry_pid" "$nginx_pid" "$inventory_pid" 2>/dev/null; do
             # A disconnected client can leave its delete handler running.
             if wait_for_gc_lock; then
                 gc_deadline=$((SECONDS + GC_TIMEOUT_SECONDS))
-                outcome=completed
-                if [[ -f /data/.registreasy-gc-index-children.json ]]; then
+                # A queued delete runs first. A stale or failed one skips collection.
+                run_gc_step python3 /opt/registreasy/inventory.py apply-delete
+                if [[ "$outcome" == completed && -f /data/.registreasy-gc-index-children.json ]]; then
                     gc_log 'requests drained; checking untagged children of deleted indexes'
                     run_gc_step python3 /opt/registreasy/inventory.py prune-index-children
                 fi

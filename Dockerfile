@@ -23,6 +23,8 @@ RUN chmod 0755 /usr/local/bin/registreasy-entrypoint \
 ARG REGISTREASY_VERSION=dev
 ENV OTEL_TRACES_EXPORTER=none REGISTREASY_VERSION=$REGISTREASY_VERSION
 EXPOSE 5000
+# The Nginx base image uses SIGQUIT, which the Bash entrypoint ignores.
+STOPSIGNAL SIGTERM
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \

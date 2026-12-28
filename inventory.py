@@ -94,7 +94,7 @@ def verify_password(user, password, htpasswd):
             ["htpasswd", "-v", "-i", htpasswd, user],
             input=password + "\n", capture_output=True, text=True, timeout=10,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
 
@@ -125,8 +125,8 @@ def env_int(name, default, low, high):
     return max(low, min(high, value))
 
 
-SESSION_IDLE_SECONDS = env_int("SESSION_IDLE_SECONDS", 1800, 1, 7 * 86400)
-SESSION_MAX_SECONDS = env_int("SESSION_MAX_SECONDS", 43200, 1, 30 * 86400)
+SESSION_IDLE_SECONDS = env_int("SESSION_IDLE_SECONDS", 7 * 86400, 1, 7 * 86400)
+SESSION_MAX_SECONDS = env_int("SESSION_MAX_SECONDS", 30 * 86400, 1, 30 * 86400)
 SESSION_LIMIT = env_int("SESSION_LIMIT", 1000, 1, 100000)
 SECURE_COOKIE = "__Host-registreasy_session"
 PLAIN_COOKIE = "registreasy_session"
@@ -250,15 +250,18 @@ def same_host(origin, host):
     """True when an Origin header names this host (scheme ignored; ports compared)."""
     if not origin or not host:
         return False
-    parsed = urllib.parse.urlsplit(origin)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            return False
+        default = 443 if parsed.scheme == "https" else 80
+        origin_host = parsed.hostname.lower(), parsed.port or default
+        target = urllib.parse.urlsplit("//" + host)
+        if not target.hostname:
+            return False
+        return origin_host == (target.hostname.lower(), target.port or default)
+    except ValueError:  # malformed port or IPv6 address
         return False
-    default = 443 if parsed.scheme == "https" else 80
-    origin_host = parsed.hostname.lower(), parsed.port or default
-    target = urllib.parse.urlsplit("//" + host)
-    if not target.hostname:
-        return False
-    return origin_host == (target.hostname.lower(), target.port or default)
 
 
 def log_auth_failure(client, user):
@@ -453,7 +456,9 @@ def cached_inventory():
         if CACHE["data"] is not None and now - CACHE["at"] < CACHE_SECONDS:
             return CACHE["data"]
         value = inventory()
-        CACHE.update(at=time.monotonic(), data=value)
+        # A queued delete runs in another process, which cannot invalidate this cache.
+        if not maintenance.active():
+            CACHE.update(at=time.monotonic(), data=value)
         return value
 
 
@@ -483,10 +488,13 @@ def manifest_dependencies(encoded, digest):
     manifest, _ = request(f"/v2/{encoded}/manifests/{digest}", ACCEPT)
     if not isinstance(manifest, dict) or manifest.get("schemaVersion") != 2:
         raise ValueError("Could not inspect a repository manifest")
-    descriptors = manifest.get("manifests", [])
+    # Go clients write an empty list or absent subject as null.
+    descriptors = manifest.get("manifests")
+    if descriptors is None:
+        descriptors = []
     if not isinstance(descriptors, list):
         raise ValueError("Could not inspect manifest dependencies")
-    subject = [manifest["subject"]] if "subject" in manifest else []
+    subject = [manifest["subject"]] if manifest.get("subject") is not None else []
     for descriptor in descriptors + subject:
         if not isinstance(descriptor, dict) or not DIGEST_RE.fullmatch(str(descriptor.get("digest", ""))):
             raise ValueError("Could not inspect a manifest dependency")
@@ -570,7 +578,7 @@ def delete_images(body):
     tag = body.get("tag")
     tags = body.get("tags")
     preview = body.get("preview") is True
-    expected_plan = body.get("plan_id")
+    expected_plan = None if preview else body.get("plan_id")
     if not preview and (not isinstance(expected_plan, str) or not PLAN_RE.fullmatch(expected_plan)):
         raise ValueError("confirmation requires a valid plan_id")
     if not valid_repo(repo):
@@ -588,7 +596,43 @@ def delete_images(body):
     with maintenance.locked():
         if maintenance.active():
             raise maintenance.Busy("Garbage collection is in progress")
+        if not preview and body.get("collect") is True:
+            return queue_delete(repo, tag, tags, expected_plan)
         return delete_tagged_manifests(repo, tag, tags, preview, expected_plan)
+
+
+def queue_delete(repo, tag, tags, expected_plan):
+    """Leave a confirmed delete for the supervisor to run once requests have drained."""
+    plan = delete_tagged_manifests(repo, tag, tags, True, expected_plan)
+    job = maintenance.queue("manual", maintenance.utc_now(), {
+        "repo": repo, "tag": tag, "tags": tags, "plan_id": expected_plan, "status": "queued"})
+    invalidate_cache()
+    return {**plan, "preview": False, "queued": True, "started_at": job["started_at"]}
+
+
+def apply_queued_delete():
+    """Run the current job's delete, if it has one. False means do not collect."""
+    # The supervisor has drained public traffic and holds the maintenance lock.
+    job = maintenance.read(maintenance.JOB, {})
+    delete = job.get("delete")
+    if delete is None:
+        return True
+    if delete["status"] != "queued":
+        return False  # never run a delete twice
+    selection = delete["repo"], delete["tag"], delete["tags"]
+    try:
+        delete_tagged_manifests(*selection, True, delete["plan_id"])
+    except Exception as exc:  # nothing has been changed yet
+        delete.update(status="not_deleted", message=str(exc)[:150])
+        maintenance.save(maintenance.JOB, job)
+        return False
+    # Saved first, so an interrupted run is reported as uncertain.
+    delete["status"] = "started"
+    maintenance.save(maintenance.JOB, job)
+    result = delete_tagged_manifests(*selection, False, delete["plan_id"])
+    delete.update(status=result["outcome"], outcomes=result["outcomes"])
+    maintenance.save(maintenance.JOB, job)
+    return result["deleted"]
 
 
 def delete_tagged_manifests(repo, tag, tags, preview, expected_plan):
@@ -596,7 +640,7 @@ def delete_tagged_manifests(repo, tag, tags, preview, expected_plan):
     repo_tags = repository_tags(encoded)
     requested = tags if tags is not None else ([tag] if tag is not None else None)
     if not repo_tags or (requested is not None and any(t not in repo_tags for t in requested)):
-        if not preview:
+        if expected_plan is not None:
             raise Conflict("registry changed since the preview; review the new plan and try again")
         raise ValueError("tag not found" if requested is not None else "repository not found or has no tags to delete")
     digests = tag_digests(repo, repo_tags)
@@ -604,7 +648,7 @@ def delete_tagged_manifests(repo, tag, tags, preview, expected_plan):
     # for the single-tag and whole-repository plans.
     plan_scope = tags if tags is not None else tag
     plan_id = hashlib.sha256(json.dumps([repo, plan_scope, digests], sort_keys=True).encode()).hexdigest()
-    if not preview and expected_plan != plan_id:
+    if expected_plan is not None and expected_plan != plan_id:
         raise Conflict("registry changed since the preview; review the new plan and try again")
     if tags is not None:
         removed_tags = list(tags)
@@ -725,10 +769,12 @@ def health():
         stats = os.statvfs(DATA)
         free = stats.f_bavail * stats.f_frsize
         probe = DATA / f".health-probe-{os.getpid()}-{threading.get_ident()}"
-        with probe.open("x") as out:
-            out.write("ok")
-        probe.unlink()
-        writable = True
+        try:
+            probe.write_text("ok")
+            writable = True
+        finally:
+            # A full disk can create the file but fail the write.
+            probe.unlink(missing_ok=True)
     except OSError:
         telemetry.count("storage_unwritable")
     return {
@@ -760,21 +806,25 @@ class Handler(BaseHTTPRequestHandler):
         return SECURE_COOKIE if self.scheme() == "https" else PLAIN_COOKIE
 
     def cookie_token(self):
-        from http.cookies import CookieError, SimpleCookie
-        jar = SimpleCookie()
-        try:
-            jar.load(self.headers.get("Cookie") or "")
-        except CookieError:
-            return None
-        morsel = jar.get(self.cookie_name())
-        return morsel.value if morsel else None
+        # Browsers share cookies across ports, so other apps on this host can add
+        # values that make SimpleCookie discard the whole header.
+        token = None
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == self.cookie_name():
+                token = value
+        return token
 
-    def cookie_header(self, token, clear=False):
+    def cookie_header(self, token, clear=False, max_age=None):
+        # A persistent cookie so a browser restart keeps the signed-in session;
+        # its lifetime never exceeds the server-side absolute limit.
         parts = [f"{self.cookie_name()}={'' if clear else token}", "Path=/", "HttpOnly", "SameSite=Strict"]
         if self.scheme() == "https":
             parts.append("Secure")
         if clear:
             parts.append("Max-Age=0")
+        elif max_age is not None:
+            parts.append(f"Max-Age={max_age}")
         return "; ".join(parts)
 
     # --- responses ---
@@ -911,7 +961,8 @@ class Handler(BaseHTTPRequestHandler):
         item = SESSIONS.get(token)
         principal = {"user": user, "role": role, "session": item}
         telemetry.count("sign_ins_total")
-        self.as_json(200, self.session_view(principal), [("Set-Cookie", self.cookie_header(token))])
+        max_age = max(1, int(item["expires_at"] - now()))
+        self.as_json(200, self.session_view(principal), [("Set-Cookie", self.cookie_header(token, max_age=max_age))])
 
     def sign_out(self):
         error = self.require_action("signout", need_origin=True)
@@ -998,7 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
                 telemetry.count("delete_previews_total" if result["preview"] else "delete_requests_total")
                 if result.get("outcome") in ("confirmed", "partial"):
                     telemetry.count("tags_deleted_total", len(result["tags"]))
-                self.as_json(200, result)
+                self.as_json(202 if result.get("queued") else 200, result)
             else:
                 self.as_json(202 if action == "gc-run" else 200, maintenance.change(action, body))
         except maintenance.Busy as exc:
@@ -1113,6 +1164,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["prune-index-children"]:
         prune_index_children()
         sys.exit(0)
+    if sys.argv[1:] == ["apply-delete"]:
+        sys.exit(0 if apply_queued_delete() else 1)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     threading.Thread(target=maintenance.run_scheduler, daemon=True).start()
     telemetry.start()

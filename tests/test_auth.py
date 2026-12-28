@@ -7,6 +7,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import threading
 import unittest
@@ -126,6 +127,8 @@ class HelpersTest(unittest.TestCase):
         self.assertFalse(inventory.same_host("null", "reg.example.com"))
         self.assertFalse(inventory.same_host(None, "reg.example.com"))
         self.assertFalse(inventory.same_host("https://reg.example.com.evil.example", "reg.example.com"))
+        self.assertFalse(inventory.same_host("http://reg.example.com:bad", "reg.example.com"))
+        self.assertFalse(inventory.same_host("http://[", "reg.example.com"))
 
     def test_parse_basic(self):
         self.assertEqual(inventory.parse_basic("Basic cHVzaDpzZWNyZXQ6eA=="), ("push", "secret:x"))
@@ -139,6 +142,12 @@ class HelpersTest(unittest.TestCase):
             self.assertFalse(inventory.verify_password("push", "a\nb", "/x"))
             self.assertFalse(inventory.verify_password(None, "pw", "/x"))
             run.assert_not_called()
+
+
+    def test_verify_password_rejects_unencodable_text(self):
+        real = subprocess.run
+        with mock.patch("subprocess.run", side_effect=lambda _, **kw: real(["cat"], **kw)):
+            self.assertFalse(inventory.verify_password("push", "\ud800", "/x"))
 
 
 class RegistryWriteTokenTest(unittest.TestCase):
@@ -261,8 +270,46 @@ class HandlerTest(unittest.TestCase):
         self.assertTrue(attrs[0].startswith("__Host-registreasy_session="))
         for attr in ("Path=/", "HttpOnly", "SameSite=Strict", "Secure"):
             self.assertIn(attr, attrs)
-        self.assertFalse(any(a.lower().startswith(("expires", "max-age", "domain")) for a in attrs))
+        self.assertIn(f"Max-Age={600}", attrs)  # the HandlerTest store's absolute lifetime
+        self.assertFalse(any(a.lower().startswith(("expires", "domain")) for a in attrs))
         self.assertIn("max-age=", headers.get("Strict-Transport-Security", ""))
+
+    def test_session_defaults_are_seven_and_thirty_days(self):
+        self.assertEqual((inventory.SESSION_IDLE_SECONDS, inventory.SESSION_MAX_SECONDS), (7 * 86400, 30 * 86400))
+        code = ("import inventory; store = inventory.SessionStore(); "
+                "print(inventory.SESSION_IDLE_SECONDS, inventory.SESSION_MAX_SECONDS, store.idle, store.maximum)")
+        env = {k: v for k, v in os.environ.items() if k not in ("SESSION_IDLE_SECONDS", "SESSION_MAX_SECONDS")}
+        run = lambda extra: subprocess.run([sys.executable, "-c", code], cwd=pathlib.Path(inventory.__file__).parent,
+                                           env={**env, **extra}, capture_output=True, text=True, check=True).stdout.split()
+        week, month = str(7 * 86400), str(30 * 86400)
+        self.assertEqual(run({}), [week, month, week, month])  # defaults reach the store
+        self.assertEqual(run({"SESSION_IDLE_SECONDS": "120", "SESSION_MAX_SECONDS": "3600"}), ["120", "3600", "120", "3600"])
+        self.assertEqual(run({"SESSION_IDLE_SECONDS": str(60 * 86400), "SESSION_MAX_SECONDS": str(60 * 86400)}), [week, month, week, month])  # capped
+
+    def test_cookie_lifetime_follows_configured_maximum_capped_by_limit(self):
+        for maximum, expected in ((90, 90), (inventory.SESSION_MAX_SECONDS, 30 * 86400)):
+            with self.subTest(maximum=maximum), \
+                    mock.patch.object(inventory, "SESSIONS", inventory.SessionStore(idle=60, maximum=maximum, limit=100)):
+                status, headers, _ = self.signin()
+                self.assertEqual(status, 200)
+                self.assertIn(f"Max-Age={expected}", [a.strip() for a in headers["Set-Cookie"].split(";")])
+
+    def test_restart_invalidates_sessions(self):
+        _, headers, _ = self.signin()
+        cookie = {"Cookie": self.cookie(headers["Set-Cookie"])}
+        # Recreating the store is what a restart does: the old cookie no longer resolves.
+        with mock.patch.object(inventory, "SESSIONS", inventory.SessionStore(idle=60, maximum=600, limit=100)):
+            self.assertEqual(self.call("GET", "/api/session", headers=cookie)[0], 401)
+
+    def test_absolute_session_lifetime_expires_even_when_active(self):
+        with mock.patch.object(inventory, "SESSIONS", inventory.SessionStore(idle=1000, maximum=100, limit=100)):
+            _, headers, _ = self.signin()
+            cookie = {"Cookie": self.cookie(headers["Set-Cookie"])}
+            for _ in range(2):
+                self.clock.t += 40
+                self.assertEqual(self.call("GET", "/api/session", headers=cookie)[0], 200)
+            self.clock.t += 30
+            self.assertEqual(self.call("GET", "/api/session", headers=cookie)[0], 401)
 
     def test_signin_over_lan_http_cookie_is_not_secure(self):
         status, headers, _ = self.signin(scheme="http", client="192.168.1.20", private=True,
@@ -271,6 +318,9 @@ class HandlerTest(unittest.TestCase):
         self.assertTrue(headers["Set-Cookie"].startswith("registreasy_session="))
         self.assertNotIn("Secure", headers["Set-Cookie"])
         self.assertNotIn("Strict-Transport-Security", headers)
+        attrs = [a.strip() for a in headers["Set-Cookie"].split(";")]
+        self.assertIn("Max-Age=600", attrs)
+        self.assertFalse(any(a.lower().startswith("domain") for a in attrs))
 
     def test_session_survives_reload_and_signout_revokes_it(self):
         _, headers, _ = self.signin()
@@ -280,7 +330,10 @@ class HandlerTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/inventory", headers=cookie)[0], 200)
         out = self.call("DELETE", "/api/session", headers={**cookie, "Origin": f"https://{self.HOST}", "X-Registreasy-Action": "signout"})
         self.assertEqual(out[0], 200)
-        self.assertIn("Max-Age=0", out[1]["Set-Cookie"])
+        attrs = [a.strip() for a in out[1]["Set-Cookie"].split(";")]
+        self.assertIn("Max-Age=0", attrs)  # cleared, not persistent
+        self.assertIn("Secure", attrs)
+        self.assertTrue(out[1]["Set-Cookie"].startswith("__Host-registreasy_session=;"))
         self.assertEqual(self.call("GET", "/api/session", headers=cookie)[0], 401)
         self.assertEqual(self.call("GET", "/api/inventory", headers=cookie)[0], 401)
 
@@ -289,6 +342,25 @@ class HandlerTest(unittest.TestCase):
         cookie = {"Cookie": self.cookie(headers["Set-Cookie"])}
         self.clock.t += 61
         self.assertEqual(self.call("GET", "/api/inventory", headers=cookie)[0], 401)
+
+    def test_idle_timeout_default_is_seven_days(self):
+        with mock.patch.object(inventory, "SESSIONS", inventory.SessionStore(idle=7 * 86400, maximum=30 * 86400)):
+            _, headers, _ = self.signin()
+            cookie = {"Cookie": self.cookie(headers["Set-Cookie"])}
+            self.clock.t += 6 * 86400
+            self.assertEqual(self.call("GET", "/api/session", headers=cookie)[0], 200)  # refreshes idle timer
+            self.clock.t += 6 * 86400
+            self.assertEqual(self.call("GET", "/api/session", headers=cookie)[0], 200)
+            self.clock.t += 7 * 86400 + 1
+            self.assertEqual(self.call("GET", "/api/session", headers=cookie)[0], 401)
+
+    def test_session_survives_other_apps_cookies(self):
+        _, headers, _ = self.signin()
+        cookie = self.cookie(headers["Set-Cookie"])
+        for other in ('prefs={"a":1}', "flag", "x=a b"):
+            with self.subTest(other=other):
+                status = self.call("GET", "/api/session", headers={"Cookie": f"{other}; {cookie}; {other}"})[0]
+                self.assertEqual(status, 200)
 
     def test_https_cookie_ignored_on_plain_http(self):
         _, headers, _ = self.signin()

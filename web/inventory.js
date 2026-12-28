@@ -141,14 +141,26 @@ const GC_OUTCOMES = {
   lock_timeout: 'skipped because a delete was still in progress; nothing was freed',
   timed_out: 'stopped after exceeding its time limit',
   failed: 'failed',
+  interrupted: 'interrupted by a restart',
 };
-async function runGc(wait) {
-  // Start collection, then poll (the registry is offline for a while) until this run has finished.
-  // Polls fail or hang while nginx drains, so only the overall deadline (or the user) ends a stuck wait.
-  const before = (await maintenanceState(POLL_TIMEOUT_MS)).last_run?.finished_at;
-  const response = await api('/api/maintenance', 'POST', 'gc-run', {});
-  if (response.status === 401) { showSignin(EXPIRED); throw Error('Session expired'); }
-  if (!response.ok) throw Error((await response.json().catch(() => ({}))).message || 'HTTP ' + response.status);
+// What happened to the delete carried by a finished run.
+function queuedDeleteText(last) {
+  const { repo, tag, tags, status, message } = last.delete;
+  const label = tag ? repo + ':' + tag : tags ? tags.length + (tags.length === 1 ? ' selected tag' : ' selected tags') + ' in ' + repo : repo;
+  const reason = GC_OUTCOMES[last.outcome] || last.outcome;
+  if (status === 'confirmed') {
+    return last.outcome === 'completed' ? 'Deleted ' + label + ' and garbage collection completed.'
+      : 'Deleted ' + label + ', but garbage collection did not complete: ' + reason + '.';
+  }
+  if (status === 'queued') return 'Nothing was deleted from ' + label + ' (collection ' + reason + '). Preview again to retry.';
+  if (status === 'not_deleted') return 'Nothing was deleted from ' + label + ': ' + message + '. Preview again to retry.';
+  if (status === 'partial') return 'Partially deleted ' + label + '. Review the result before retrying.';
+  if (status === 'refused') return 'The registry refused the delete for ' + label + '.';
+  return 'Delete outcome unknown for ' + label + '. Preview again before retrying.';
+}
+// Poll (the registry is offline for a while) until the run holding the queued delete has finished.
+// Polls fail or hang while nginx drains, so only the overall deadline (or the user) ends a stuck wait.
+async function waitForRun(wait, startedAt) {
   const deadline = Date.now() + GC_WAIT_MS;
   for (;;) {
     await new Promise(resolve => setTimeout(resolve, 2000));
@@ -162,9 +174,9 @@ async function runGc(wait) {
       continue; // registry offline or a hung poll; the next pass re-checks the deadline
     }
     const last = state.last_run;
-    if (!state.active && last && last.finished_at !== before) {
-      if (last.outcome === 'completed') return;
-      throw Error('outcome was ' + last.outcome);
+    if (!state.active) {
+      if (last?.started_at === startedAt) return last;
+      throw Error('its result is no longer available');
     }
   }
 }
@@ -207,28 +219,34 @@ async function deleteFlow(repo, selection) {
     const stopBusy = () => { deleteBusy.classList.add('hidden'); deleteCancel.disabled = false; deleteCancel.textContent = 'Cancel'; };
     const wait = { background: false };
     try {
-      busy('Deleting…');
-      const done = await callDelete({ repo, ...selector, plan_id: plan.plan_id });
+      busy(collect ? 'Queuing delete…' : 'Deleting…');
+      const done = await callDelete({ repo, ...selector, plan_id: plan.plan_id, ...(collect && { collect }) });
       const message = {
         confirmed: 'Deleted ' + label + '. Disk space is reclaimed at the next garbage collection.',
         partial: 'Partially deleted ' + label + '. Review the result before retrying.',
         unknown: 'Delete outcome unknown for ' + label + '. Preview again before retrying.',
         refused: 'The registry refused the delete for ' + label + '.',
       };
-      let text = message[done.outcome];
-      if (collect && done.outcome === 'confirmed') {
-        busy('Deleted. Running garbage collection; the registry is briefly offline…');
+      let text = message[done.outcome], outcomes = done.outcomes, failed = !done.deleted;
+      if (done.queued) {
+        busy('Waiting for transfers to finish, then deleting and collecting; the registry is briefly offline…');
         try {
           deleteCancel.textContent = 'Continue in background';
           deleteCancel.disabled = false;
           deleteWait = wait;
-          text = await runGc(wait) === 'background'
-            ? 'Deleted ' + label + '. Garbage collection continues in the background; its result will appear in Settings.'
-            : 'Deleted ' + label + ' and garbage collection completed.';
+          const last = await waitForRun(wait, done.started_at);
+          if (last === 'background') {
+            text = 'Delete of ' + label + ' is queued and continues in the background; its result will appear in Settings.';
+            outcomes = []; failed = false;
+          } else {
+            text = queuedDeleteText(last);
+            outcomes = last.delete.outcomes || [];
+            failed = last.delete.status !== 'confirmed' || last.outcome !== 'completed';
+          }
         } catch (error) {
           if (!session) return deleteDialog.close();
           stopBusy();
-          deleteError.textContent = 'Deleted ' + label + ', but garbage collection did not complete: ' + error.message;
+          deleteError.textContent = 'Delete of ' + label + ' was queued, but its result is not known: ' + error.message + '. Check Settings.';
           deleteError.classList.remove('hidden');
           await load();
           return;
@@ -238,7 +256,7 @@ async function deleteFlow(repo, selection) {
       }
       stopBusy();
       deleteDialog.close();
-      showDeleteResult(text, done.outcomes, !done.deleted);
+      showDeleteResult(text, outcomes, failed);
       await load();
     } catch (error) {
       stopBusy();
@@ -257,7 +275,7 @@ deleteCancel.addEventListener('click', () => {
   if (!deleteWait) return deleteDialog.close();
   deleteWait.background = true;
   deleteCancel.disabled = true;
-  deleteBusy.querySelector('span').textContent = 'Leaving garbage collection running…';
+  deleteBusy.querySelector('span').textContent = 'Leaving it running…';
 });
 deleteDialog.addEventListener('cancel', event => {
   if (!deleteCancel.disabled && !deleteWait) return;
@@ -293,6 +311,7 @@ async function loadMaintenance(action, body) {
       'Time zone: ' + state.timezone + '.',
       state.cleanup_pending ? 'Some deleted data still uses disk space; the next run collects it.' : '',
       last ? 'Last run (' + formatted(last.finished_at, state.timezone) + '): ' + (GC_OUTCOMES[last.outcome] || last.outcome) + '.' : '',
+      last?.delete ? queuedDeleteText(last) : '',
     ].filter(Boolean).join(' ');
     if (state.active) {
       gcTimer = setTimeout(watchMaintenance, 2000);
@@ -728,8 +747,11 @@ function render() {
         digestCell.append(digest); row.append(digestCell);
         if (canDelete) {
           const cell = el('td','actions');
-          const remove = button('', 'danger small', () => deleteFlow(repo.name, { tag: tag.tag }));
-          remove.title = 'Delete ' + repo.name + ':' + tag.tag;
+          // Tags sharing a row share a manifest, and the server only deletes it with all of them.
+          const names = group.map(item => item.tag);
+          const remove = button('', 'danger small', () =>
+            deleteFlow(repo.name, names.length > 1 ? { tags: names } : { tag: tag.tag }));
+          remove.title = 'Delete ' + repo.name + ':' + names.join(', ');
           remove.setAttribute('aria-label', remove.title);
           remove.append(icon('M3 6h18 M9 6V3h6v3 M6 6l1 15h10l1-15 M10 10v7 M14 10v7'));
           cell.append(remove);
